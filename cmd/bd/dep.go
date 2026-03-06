@@ -1043,13 +1043,21 @@ func ParseExternalRef(ref string) (project, capability string) {
 }
 
 // resolveExternalDependencies fetches issue metadata for external (cross-rig) dependencies.
-// It queries raw dependency records, finds external refs, and resolves them via routing.
+// It queries raw dependency records, finds external refs and cross-prefix deps,
+// and resolves them via routing.
+//
+// This handles two cases that GetDependenciesWithMetadata silently drops:
+// 1. external: prefixed refs (e.g., "external:gastown:gt-42zaq")
+// 2. Cross-prefix raw IDs (e.g., "eo-yyy" stored in an "hq-*" database)
+//
+// Both are stored in the dependencies table but can't be resolved locally because
+// the target issue lives in a different rig's database. (bd-30o)
 func resolveExternalDependencies(ctx context.Context, depStore *dolt.DoltStore, issueID string, typeFilter string) []*types.IssueWithDependencyMetadata {
 	if depStore == nil {
 		return nil
 	}
 
-	// Get raw dependency records to find external refs
+	// Get raw dependency records to find external refs and cross-prefix deps
 	deps, err := depStore.GetDependencyRecords(ctx, issueID)
 	if err != nil {
 		if isVerbose() {
@@ -1062,6 +1070,10 @@ func resolveExternalDependencies(ctx context.Context, depStore *dolt.DoltStore, 
 		fmt.Fprintf(os.Stderr, "[external-deps] found %d raw deps for %s\n", len(deps), issueID)
 	}
 
+	// Determine which deps GetDependenciesWithMetadata already resolved (local issues).
+	// We only need to handle deps that it couldn't resolve.
+	sourcePrefix := types.ExtractPrefix(issueID)
+
 	var result []*types.IssueWithDependencyMetadata
 	beadsDir := getBeadsDir()
 
@@ -1070,8 +1082,11 @@ func resolveExternalDependencies(ctx context.Context, depStore *dolt.DoltStore, 
 			fmt.Fprintf(os.Stderr, "[external-deps] checking dep: %s -> %s (%s)\n", dep.IssueID, dep.DependsOnID, dep.Type)
 		}
 
-		// Skip non-external refs (already handled by GetDependenciesWithMetadata)
-		if !IsExternalRef(dep.DependsOnID) {
+		isExtRef := IsExternalRef(dep.DependsOnID)
+		isCrossPrefix := !isExtRef && types.ExtractPrefix(dep.DependsOnID) != sourcePrefix
+
+		// Skip deps that GetDependenciesWithMetadata already handles (same-prefix local deps)
+		if !isExtRef && !isCrossPrefix {
 			continue
 		}
 
@@ -1083,63 +1098,120 @@ func resolveExternalDependencies(ctx context.Context, depStore *dolt.DoltStore, 
 			continue
 		}
 
-		// Parse external ref: external:<project>:<issue-id>
-		project, targetID := ParseExternalRef(dep.DependsOnID)
-		if project == "" || targetID == "" {
-			if isVerbose() {
-				fmt.Fprintf(os.Stderr, "[external-deps] failed to parse external ref: %s\n", dep.DependsOnID)
+		if isExtRef {
+			// Handle external: prefixed refs (e.g., "external:gastown:gt-42zaq")
+			project, targetID := ParseExternalRef(dep.DependsOnID)
+			if project == "" || targetID == "" {
+				if isVerbose() {
+					fmt.Fprintf(os.Stderr, "[external-deps] failed to parse external ref: %s\n", dep.DependsOnID)
+				}
+				continue
 			}
-			continue
-		}
 
-		if isVerbose() {
-			fmt.Fprintf(os.Stderr, "[external-deps] parsed: project=%s, targetID=%s\n", project, targetID)
-		}
-
-		// Resolve the beads directory for this project via routing
-		targetBeadsDir, _, err := routing.ResolveBeadsDirForRig(project, beadsDir)
-		if err != nil {
 			if isVerbose() {
-				fmt.Fprintf(os.Stderr, "[external-deps] routing error for %s: %v\n", project, err)
+				fmt.Fprintf(os.Stderr, "[external-deps] parsed: project=%s, targetID=%s\n", project, targetID)
 			}
-			continue // Project not configured in routes
-		}
 
-		if isVerbose() {
-			fmt.Fprintf(os.Stderr, "[external-deps] resolved beads dir: %s\n", targetBeadsDir)
-		}
-
-		// Open storage for the target rig (auto-detect backend from metadata.json)
-		targetStore, err := dolt.NewFromConfig(ctx, targetBeadsDir)
-		if err != nil {
+			resolved := resolveIssueFromRig(ctx, project, targetID, beadsDir)
+			if resolved != nil {
+				result = append(result, &types.IssueWithDependencyMetadata{
+					Issue:          *resolved,
+					DependencyType: dep.Type,
+				})
+			}
+		} else {
+			// Handle cross-prefix raw IDs (e.g., "eo-yyy" in an "hq-*" database) (bd-30o)
+			targetID := dep.DependsOnID
 			if isVerbose() {
-				fmt.Fprintf(os.Stderr, "[external-deps] failed to open target db %s: %v\n", targetBeadsDir, err)
+				fmt.Fprintf(os.Stderr, "[external-deps] cross-prefix dep: %s (source prefix: %s)\n", targetID, sourcePrefix)
 			}
-			continue // Can't open target database
-		}
 
-		// Fetch the issue from the target rig
-		issue, err := targetStore.GetIssue(ctx, targetID)
-		_ = targetStore.Close() // Best effort cleanup
-		if err != nil || issue == nil {
-			if isVerbose() {
-				fmt.Fprintf(os.Stderr, "[external-deps] issue not found: %s (err=%v)\n", targetID, err)
+			resolved := resolveIssueViaRouting(ctx, targetID, beadsDir)
+			if resolved != nil {
+				result = append(result, &types.IssueWithDependencyMetadata{
+					Issue:          *resolved,
+					DependencyType: dep.Type,
+				})
 			}
-			continue // Issue not found in target
 		}
-
-		if isVerbose() {
-			fmt.Fprintf(os.Stderr, "[external-deps] resolved issue: %s - %s\n", issue.ID, issue.Title)
-		}
-
-		// Convert to IssueWithDependencyMetadata
-		result = append(result, &types.IssueWithDependencyMetadata{
-			Issue:          *issue,
-			DependencyType: dep.Type,
-		})
 	}
 
 	return result
+}
+
+// resolveIssueFromRig resolves an issue from a specific rig/project name.
+func resolveIssueFromRig(ctx context.Context, rigOrProject, targetID, beadsDir string) *types.Issue {
+	targetBeadsDir, _, err := routing.ResolveBeadsDirForRig(rigOrProject, beadsDir)
+	if err != nil {
+		if isVerbose() {
+			fmt.Fprintf(os.Stderr, "[external-deps] routing error for %s: %v\n", rigOrProject, err)
+		}
+		return nil
+	}
+
+	if isVerbose() {
+		fmt.Fprintf(os.Stderr, "[external-deps] resolved beads dir: %s\n", targetBeadsDir)
+	}
+
+	targetStore, err := dolt.NewFromConfig(ctx, targetBeadsDir)
+	if err != nil {
+		if isVerbose() {
+			fmt.Fprintf(os.Stderr, "[external-deps] failed to open target db %s: %v\n", targetBeadsDir, err)
+		}
+		return nil
+	}
+
+	issue, err := targetStore.GetIssue(ctx, targetID)
+	_ = targetStore.Close()
+	if err != nil || issue == nil {
+		if isVerbose() {
+			fmt.Fprintf(os.Stderr, "[external-deps] issue not found: %s (err=%v)\n", targetID, err)
+		}
+		return nil
+	}
+
+	if isVerbose() {
+		fmt.Fprintf(os.Stderr, "[external-deps] resolved issue: %s - %s\n", issue.ID, issue.Title)
+	}
+	return issue
+}
+
+// resolveIssueViaRouting resolves an issue by its ID using prefix-based routing.
+// Used for cross-prefix deps where we don't know the project name, only the target ID.
+func resolveIssueViaRouting(ctx context.Context, targetID, beadsDir string) *types.Issue {
+	targetBeadsDir, routed, err := routing.ResolveBeadsDirForID(ctx, targetID, beadsDir)
+	if err != nil || !routed {
+		if isVerbose() {
+			fmt.Fprintf(os.Stderr, "[external-deps] no route for cross-prefix ID %s (routed=%v, err=%v)\n", targetID, routed, err)
+		}
+		return nil
+	}
+
+	if isVerbose() {
+		fmt.Fprintf(os.Stderr, "[external-deps] cross-prefix resolved beads dir: %s\n", targetBeadsDir)
+	}
+
+	targetStore, err := dolt.NewFromConfig(ctx, targetBeadsDir)
+	if err != nil {
+		if isVerbose() {
+			fmt.Fprintf(os.Stderr, "[external-deps] failed to open target db %s: %v\n", targetBeadsDir, err)
+		}
+		return nil
+	}
+
+	issue, err := targetStore.GetIssue(ctx, targetID)
+	_ = targetStore.Close()
+	if err != nil || issue == nil {
+		if isVerbose() {
+			fmt.Fprintf(os.Stderr, "[external-deps] issue not found: %s (err=%v)\n", targetID, err)
+		}
+		return nil
+	}
+
+	if isVerbose() {
+		fmt.Fprintf(os.Stderr, "[external-deps] resolved cross-prefix issue: %s - %s\n", issue.ID, issue.Title)
+	}
+	return issue
 }
 
 func init() {
