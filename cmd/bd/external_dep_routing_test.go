@@ -437,6 +437,124 @@ func TestCrossPrefixDepResolution(t *testing.T) {
 		localIssue.ID, resolvedDep.Issue.ID, resolvedDep.Issue.Title, resolvedDep.DependencyType)
 }
 
+// TestNormalizeToExternalRef verifies that cross-prefix dep targets are
+// normalized to external ref format during dep add, ensuring they persist
+// correctly and are queryable via resolveExternalDependencies. (bd-cx2)
+func TestNormalizeToExternalRef(t *testing.T) {
+	ctx := context.Background()
+
+	// Create temp directory structure with two databases (hq and eo)
+	tmpDir := t.TempDir()
+
+	hqBeadsDir := filepath.Join(tmpDir, ".beads")
+	if err := os.MkdirAll(hqBeadsDir, 0755); err != nil {
+		t.Fatalf("Failed to create hq beads dir: %v", err)
+	}
+
+	rigBeadsDir := filepath.Join(tmpDir, "rig", ".beads")
+	if err := os.MkdirAll(rigBeadsDir, 0755); err != nil {
+		t.Fatalf("Failed to create rig beads dir: %v", err)
+	}
+
+	hqDBPath := filepath.Join(hqBeadsDir, "dolt")
+	hqStore := newTestStoreIsolatedDB(t, hqDBPath, "hq")
+
+	rigDBPath := filepath.Join(rigBeadsDir, "dolt")
+	rigStore := newTestStoreIsolatedDB(t, rigDBPath, "eo")
+
+	// Create issues in each database
+	localIssue := &types.Issue{
+		ID:        "hq-local1",
+		Title:     "Local HQ issue",
+		IssueType: types.TypeTask,
+		Status:    types.StatusOpen,
+		Priority:  1,
+	}
+	if err := hqStore.CreateIssue(ctx, localIssue, "test"); err != nil {
+		t.Fatalf("Failed to create local issue: %v", err)
+	}
+
+	remoteIssue := &types.Issue{
+		ID:        "eo-remote1",
+		Title:     "Remote issue in other rig",
+		IssueType: types.TypeTask,
+		Status:    types.StatusOpen,
+		Priority:  1,
+	}
+	if err := rigStore.CreateIssue(ctx, remoteIssue, "test"); err != nil {
+		t.Fatalf("Failed to create remote issue: %v", err)
+	}
+	rigStore.Close()
+
+	// Create routes.jsonl
+	routesContent := `{"prefix":"eo-","path":"rig"}`
+	routesPath := filepath.Join(hqBeadsDir, "routes.jsonl")
+	if err := os.WriteFile(routesPath, []byte(routesContent), 0644); err != nil {
+		t.Fatalf("Failed to write routes.jsonl: %v", err)
+	}
+
+	// Set up global state
+	oldDbPath := dbPath
+	dbPath = hqDBPath
+	t.Cleanup(func() { dbPath = oldDbPath })
+
+	oldStore := store
+	store = hqStore
+	t.Cleanup(func() { store = oldStore })
+
+	oldWd, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("Failed to get working directory: %v", err)
+	}
+	if err := os.Chdir(tmpDir); err != nil {
+		t.Fatalf("Failed to change to temp directory: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(oldWd) })
+
+	// Test normalizeToExternalRef: cross-prefix target should be converted
+	result := normalizeToExternalRef("hq-local1", "eo-remote1")
+	if !strings.HasPrefix(result, "external:") {
+		t.Errorf("Expected external ref, got %q", result)
+	}
+	if !strings.Contains(result, "eo-remote1") {
+		t.Errorf("Expected result to contain target ID, got %q", result)
+	}
+	t.Logf("normalizeToExternalRef(hq-local1, eo-remote1) = %q", result)
+
+	// Test: same-prefix targets should NOT be converted
+	samePrefix := normalizeToExternalRef("hq-local1", "hq-other")
+	if samePrefix != "hq-other" {
+		t.Errorf("Same-prefix should not be converted, got %q", samePrefix)
+	}
+
+	// Test: already-external refs should pass through unchanged
+	alreadyExt := normalizeToExternalRef("hq-local1", "external:rig:eo-remote1")
+	if alreadyExt != "external:rig:eo-remote1" {
+		t.Errorf("External ref should pass through unchanged, got %q", alreadyExt)
+	}
+
+	// Verify the normalized dep can be stored and later resolved
+	dep := &types.Dependency{
+		IssueID:     "hq-local1",
+		DependsOnID: result, // the normalized external ref
+		Type:        types.DepBlocks,
+	}
+	if err := hqStore.AddDependency(ctx, dep, "test"); err != nil {
+		t.Fatalf("Failed to add normalized dependency: %v", err)
+	}
+
+	// Verify resolveExternalDependencies can resolve it
+	resolved := resolveExternalDependencies(ctx, hqStore, "hq-local1", "")
+	if len(resolved) != 1 {
+		t.Fatalf("Expected 1 resolved dep, got %d", len(resolved))
+	}
+	if resolved[0].Issue.ID != "eo-remote1" {
+		t.Errorf("Expected resolved dep ID %q, got %q", "eo-remote1", resolved[0].Issue.ID)
+	}
+	t.Logf("Round-trip: stored %q, resolved to %s: %s",
+		result, resolved[0].Issue.ID, resolved[0].Issue.Title)
+}
+
 // TestNoExternalDeps verifies that resolveExternalDepsViaRouting returns nil
 // when there are no external deps (common case - no performance overhead).
 func TestNoExternalDeps(t *testing.T) {

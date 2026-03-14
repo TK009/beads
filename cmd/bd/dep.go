@@ -60,6 +60,36 @@ func isChildOf(childID, parentID string) bool {
 	return strings.HasPrefix(childID, parentID+".")
 }
 
+// normalizeToExternalRef converts a raw cross-prefix dependency target to
+// external ref format (external:<rig>:<id>). This ensures the dep is stored
+// consistently so that resolveExternalDependencies can find it later.
+// Without this, cross-prefix deps stored as raw IDs are silently dropped by
+// storage-layer queries that JOIN dependencies with the issues table (the
+// target doesn't exist in the local issues table). (bd-cx2)
+//
+// Returns the original ID unchanged if:
+//   - it's already an external ref
+//   - the prefixes are the same (not cross-prefix)
+//   - no route is found for the target prefix
+func normalizeToExternalRef(sourceID, targetID string) string {
+	if strings.HasPrefix(targetID, "external:") {
+		return targetID
+	}
+	sourcePrefix := types.ExtractPrefix(sourceID)
+	targetPrefix := types.ExtractPrefix(targetID)
+	if sourcePrefix == "" || targetPrefix == "" || sourcePrefix == targetPrefix {
+		return targetID
+	}
+	beadsDir := getBeadsDir()
+	if beadsDir == "" {
+		return targetID
+	}
+	if extRef := routing.ResolveToExternalRef(targetID, beadsDir); extRef != "" {
+		return extRef
+	}
+	return targetID
+}
+
 // warnIfCyclesExist checks for dependency cycles and prints a warning if found.
 func warnIfCyclesExist(s *dolt.DoltStore) {
 	if s == nil {
@@ -141,6 +171,9 @@ Examples:
 				FatalErrorRespectJSON("%v", err)
 			}
 			defer toCleanup()
+
+			// Normalize cross-prefix deps to external ref format (bd-cx2)
+			toID = normalizeToExternalRef(fromID, toID)
 
 			// Check for child→parent dependency anti-pattern
 			if isChildOf(fromID, toID) {
@@ -282,6 +315,10 @@ Examples:
 				defer toCleanup()
 			}
 		}
+
+		// Normalize cross-prefix deps to external ref format so they persist
+		// correctly across database boundaries (bd-cx2).
+		toID = normalizeToExternalRef(fromID, toID)
 
 		// Check for child→parent dependency anti-pattern
 		// This creates a deadlock: child can't start (parent open), parent can't close (children not done)
